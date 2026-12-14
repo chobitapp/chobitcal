@@ -5,6 +5,13 @@ dist/
 .env*
 .DS_Store
 
+/.agent/
+/.agents/
+/.claude/
+/.cursor/
+/.gemini/
+/.github/
+
 # Local OAuth credentials, review materials and recordings
 client_secret*.json
 credentials.json
