@@ -11,5 +11,11 @@
 		"noEmit": true,
 		"types": ["vite/client", "node"]
 	},
-	"include": ["src", "worker", "cloudflare.config.ts", "tests", "vite.config.ts"]
+	"include": [
+		"src",
+		"worker",
+		"cloudflare.config.ts",
+		"tests",
+		"vite.config.ts"
+	]
 }
