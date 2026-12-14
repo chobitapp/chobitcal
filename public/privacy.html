@@ -7,18 +7,19 @@
 <link rel="icon" href="/brand.svg">
 <style>
 @font-face{font-family:Jersey;src:url(/fonts/jersey15-latin.woff2)}
-body{margin:0;color:#191919;font:14px/1.85 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif}
+body{margin:0;color:#191919;font:1.0625rem/1.85 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif}
 header{border-bottom:1px solid #e9e9e9}
 header div,main{max-width:720px;margin:auto;padding:0 22px}
-header div{display:flex;height:52px;align-items:center;justify-content:space-between}
+header div{display:flex;min-height:56px;flex-wrap:wrap;align-items:center;justify-content:space-between}
 a{color:#333;text-underline-offset:3px}
-.brand{font:22px/1 Jersey;text-decoration:none;letter-spacing:.02em}
+.brand{font:1.5rem/1 Jersey;text-decoration:none;letter-spacing:.02em}
 .brand span{color:#fff;background:#ff6699;padding:0 .12em;margin-left:.06em}
-h1{font-size:23px;line-height:1.4;margin:42px 0 6px}
-h2{font-size:17px;margin:32px 0 6px}
+h1{font-size:clamp(1.5rem,5vw,1.75rem);line-height:1.4;margin:42px 0 6px}
+h2{font-size:1.3125rem;margin:32px 0 6px}
 p{margin:6px 0 12px}
-small{color:#666}
-main{padding-bottom:64px}
+small{color:#555;font-size:.9375rem}
+main{padding-bottom:64px;overflow-wrap:anywhere}
+@media(prefers-contrast:more){.brand span{background:#b51f58}}
 </style>
 </head>
 <body>

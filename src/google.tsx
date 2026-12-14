@@ -181,6 +181,62 @@ export function Google() {
 	);
 }
 
+function ChangeCounts(props: { row: Count }) {
+	return (
+		<p class="counts">
+			<span>作成 {props.row.create} 件</span>
+			<span>更新 {props.row.update} 件</span>
+			<span>削除 {props.row.remove} 件</span>
+		</p>
+	);
+}
+
+function SyncCheckbox(props: {
+	label: string;
+	account?: string;
+	checked: boolean;
+	disabled: boolean;
+	onChange: (checked: boolean) => void;
+}) {
+	return (
+		<Check.Root
+			class="box"
+			disabled={props.disabled}
+			checked={props.checked}
+			onChange={props.onChange}
+		>
+			<Check.Input
+				aria-label={
+					props.account ? props.account + " " + props.label : props.label
+				}
+			/>
+			<Check.Control class="control">
+				<Check.Indicator>
+					<svg
+						viewBox="0 0 16 16"
+						aria-hidden="true"
+						width="16"
+						height="16"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2.2"
+						stroke-linecap="round"
+						stroke-linejoin="round"
+					>
+						<path d="m3 8 3.25 3.25L13 4.5" />
+					</svg>
+				</Check.Indicator>
+			</Check.Control>
+			<span
+				aria-hidden="true"
+				class={props.account ? "mobile-label" : undefined}
+			>
+				{props.label}
+			</span>
+		</Check.Root>
+	);
+}
+
 function Connected(props: {
 	email: string;
 	accounts: Account[];
@@ -453,7 +509,10 @@ function Connected(props: {
 						props.sync?.last_result
 					}
 				>
-					<p>前回の結果　{props.sync?.last_result}</p>
+					<p class="last-result">
+						<span>前回の結果</span>
+						{props.sync?.last_result}
+					</p>
 				</Show>
 				<p role="alert">{pausing() && failed() ? message() : ""}</p>
 				<p role="status">
@@ -544,8 +603,9 @@ function Connected(props: {
 										<For each={["source", "target"] as const}>
 											{(k) => (
 												<td>
-													<Check.Root
-														class="box"
+													<SyncCheckbox
+														account={a.email}
+														label={k === "source" ? "同期元" : "同期先"}
 														disabled={busy() || needsAccount()}
 														checked={rules()[i()][k]}
 														onChange={(value) => {
@@ -558,20 +618,7 @@ function Connected(props: {
 															setConfirmed("");
 															setMessage("");
 														}}
-													>
-														<Check.Input
-															aria-label={
-																a.email +
-																(k === "source" ? " 同期元" : " 同期先")
-															}
-														/>
-														<Check.Control class="control">
-															<Check.Indicator>✓</Check.Indicator>
-														</Check.Control>
-														<span aria-hidden="true" class="mobile-label">
-															{k === "source" ? "同期元" : "同期先"}
-														</span>
-													</Check.Root>
+													/>
 												</td>
 											)}
 										</For>
@@ -699,27 +746,19 @@ function Connected(props: {
 									<span>{link.sources.map(email).join("、") || "なし"}</span>
 								</div>
 								<Show when={counts().find((row) => row.id === link.target)}>
-									{(row) => (
-										<p>
-											作成 {row().create} 件　更新 {row().update} 件　削除{" "}
-											{row().remove} 件
-										</p>
-									)}
+									{(row) => <ChangeCounts row={row()} />}
 								</Show>
 							</div>
 						)}
 					</For>
 					<div class="sync-controls">
 						<Show when={!props.previewOnly}>
-							<label class="auto">
-								<input
-									type="checkbox"
-									checked={automatic()}
-									disabled={busy()}
-									onChange={(e) => setAutomatic(e.currentTarget.checked)}
-								/>
-								同期後も5分ごとに自動同期
-							</label>
+							<SyncCheckbox
+								label="同期後も5分ごとに自動同期"
+								checked={automatic()}
+								disabled={busy()}
+								onChange={setAutomatic}
+							/>
 						</Show>
 						<div class="actions">
 							<button
@@ -808,10 +847,7 @@ function Connected(props: {
 										{(row) => (
 											<div class="preview">
 												<strong>{email(row.id)}</strong>
-												<p>
-													作成 {row.create} 件　更新 {row.update} 件　削除{" "}
-													{row.remove} 件
-												</p>
+												<ChangeCounts row={row} />
 											</div>
 										)}
 									</For>
