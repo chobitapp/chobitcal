@@ -15,6 +15,7 @@ function fixture() {
 	const db = new DatabaseSync(":memory:");
 	db.exec(readFileSync("migrations/0001_accounts.sql", "utf8"));
 	db.exec(readFileSync("migrations/0002_sync.sql", "utf8"));
+	db.exec(readFileSync("migrations/0003_block_title.sql", "utf8"));
 	db.exec(readFileSync("migrations/0004_sync_jobs.sql", "utf8"));
 	function prepare(sql: string) {
 		return {
@@ -189,10 +190,16 @@ test("確認済みメールによる認証、ワンタイムstate、暗号化、
 		[{ id: "b", count: 2, create: 2, update: 0, remove: 0 }],
 	);
 	assert.equal((await call("settings", rules)).status, 200);
+	const settings = (blockTitle: unknown) =>
+		JSON.stringify({ rules: JSON.parse(rules), blockTitle });
+	for (const invalid of ["", "  ", 123, "bad\nx", "a".repeat(61)])
+		assert.equal((await call("preview", settings(invalid))).ok, false);
+	assert.equal((await call("settings", settings("  Busy  "))).status, 200);
 	await call(await start("connect"));
 	const status = await (await call("status")).text();
 	assert.doesNotMatch(status, /refresh|ciphertext|secret-id/);
 	assert.equal(JSON.parse(status).accounts[1].target, true);
+	assert.equal(JSON.parse(status).sync.block_title, "Busy");
 	fail = true;
 	assert.equal((await call("preview", rules)).status, 502);
 	await call("logout", "");
@@ -217,6 +224,7 @@ test("手動同期と定期実行が同じ対応を使い、応答喪失・競�
 		failRead = false,
 		loseResponse = true;
 	const remote = new Map<string, any>();
+	let expectedTitle = "予定あり";
 	const methods: string[] = [];
 	t.mock.method(
 		globalThis,
@@ -263,7 +271,11 @@ test("手動同期と定期実行が同じ対応を使い、応答喪失・競�
 				return new Response(null, { status: 204 });
 			}
 			const body = JSON.parse(String(options.body));
-			assert.equal(body.summary, "予定あり");
+			assert.equal(body.summary, expectedTitle);
+			assert.equal(
+				typeof body.extendedProperties.private.chobitcalTitleHash,
+				"string",
+			);
 			assert.equal(body.visibility, "private");
 			assert.equal(body.transparency, "opaque");
 			assert.equal(body.reminders.useDefault, false);
@@ -314,6 +326,28 @@ test("手動同期と定期実行が同じ対応を使い、応答喪失・競�
 	await scheduled();
 	assert.deepEqual(methods, ["POST", "PATCH"]);
 	const old = [...remote.keys()][0];
+	delete remote.get(old).extendedProperties.private.chobitcalTitleHash;
+	await scheduled();
+	assert.deepEqual(methods, ["POST", "PATCH"]);
+	const renamed = await snapshot(runtime, "owner", undefined, "Busy");
+	assert.equal(renamed.counts[0].update, 1);
+	assert.equal(renamed.counts[0].create, 0);
+	const renameApproval = {
+		rules: renamed.rules,
+		blockTitle: "Busy",
+		automatic: true,
+		fingerprint: renamed.fingerprint,
+	};
+	await assert.rejects(
+		execute(runtime, "owner", { ...renameApproval, blockTitle: "Other" }),
+		/変わりました/,
+	);
+	expectedTitle = "Busy";
+	await execute(runtime, "owner", renameApproval);
+	await drain();
+	assert.equal(remote.get(old).summary, "Busy");
+	await scheduled();
+	assert.deepEqual(methods, ["POST", "PATCH", "PATCH"]);
 	remote.clear();
 	await scheduled();
 	assert.equal(remote.has(old), false);
@@ -328,7 +362,7 @@ test("手動同期と定期実行が同じ対応を使い、応答喪失・競�
 	assert.equal(remote.size, 1);
 	failRead = false;
 	await scheduled();
-	assert.deepEqual(methods, ["POST", "PATCH", "POST", "DELETE"]);
+	assert.deepEqual(methods, ["POST", "PATCH", "PATCH", "POST", "DELETE"]);
 	assert.equal(remote.size, 0);
 	assert.equal(db.prepare("SELECT count(*) AS n FROM blocks").get()?.n, 0);
 	db.close();
@@ -374,13 +408,14 @@ test("書き込み再認可では選択したGoogleアカウントと権限の�
 	assert.equal(db.prepare("SELECT writable FROM accounts").get()?.writable, 1);
 	const rules = [{ id: "a", source: true, target: true }];
 	const preview = (await (
-		await call("preview", JSON.stringify(rules))
+		await call("preview", JSON.stringify({ rules, blockTitle: "–" }))
 	).json()) as { fingerprint: string };
 	const res = await call(
 		"sync",
 		JSON.stringify({
 			rules,
 			automatic: true,
+			blockTitle: "–",
 			fingerprint: preview.fingerprint,
 		}),
 	);

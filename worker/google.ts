@@ -126,7 +126,9 @@ export type EventItem = {
 	status: string;
 	transparency?: string;
 	attendees?: { self?: boolean; responseStatus?: string }[];
-	extendedProperties?: { private?: { chobitcal?: string } };
+	extendedProperties?: {
+		private?: { chobitcal?: string; chobitcalTitleHash?: string };
+	};
 };
 export async function readEntries(
 	access: string,
@@ -302,7 +304,12 @@ async function sendParts(access: string, parts: Part[]): Promise<Result[]> {
 	});
 }
 
-export async function writeBlocks(access: string, writes: Write[]) {
+export async function writeBlocks(
+	access: string,
+	writes: Write[],
+	title: string,
+	titleHash: string,
+) {
 	const parts = writes.map(
 		({ method, remote, marker, start, end, etag }): Part => {
 			if (method !== "POST" && !etag) throw Error("missing etag");
@@ -322,14 +329,14 @@ export async function writeBlocks(access: string, writes: Write[]) {
 						? undefined
 						: JSON.stringify({
 								...(method === "POST" ? { id: remote } : {}),
-								summary: "予定あり",
+								summary: title,
 								visibility: "private",
 								transparency: "opaque",
 								reminders: { useDefault: false, overrides: [] },
 								start: { dateTime: new Date(start).toISOString() },
 								end: { dateTime: new Date(end).toISOString() },
 								extendedProperties: {
-									private: { chobitcal: marker },
+									private: { chobitcal: marker, chobitcalTitleHash: titleHash },
 								},
 							}),
 			};
@@ -363,6 +370,7 @@ export async function writeBlocks(access: string, writes: Write[]) {
 			if (
 				item &&
 				meta?.chobitcal === w.marker &&
+				meta.chobitcalTitleHash === titleHash &&
 				Date.parse(item.start?.dateTime ?? "") === w.start &&
 				Date.parse(item.end?.dateTime ?? "") === w.end &&
 				item.visibility === "private" &&

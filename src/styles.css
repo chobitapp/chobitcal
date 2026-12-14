@@ -622,3 +622,39 @@ input[type="text"] {
 	font-size: 12px;
 	line-height: 1.75;
 }
+
+.block-title {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	margin-top: 20px;
+	font-size: 13px;
+}
+.block-title input {
+	width: min(280px, 40%);
+	min-width: 0;
+	padding: 8px 10px;
+}
+.block-title .plain {
+	font-size: 12px;
+	padding: 6px 0;
+}
+.block-title .plain:disabled {
+	cursor: default;
+}
+.modal p {
+	overflow-wrap: anywhere;
+}
+@media (max-width: 540px) {
+	.block-title {
+		display: grid;
+		grid-template-columns: 1fr auto;
+		gap: 6px 12px;
+	}
+	.block-title input {
+		grid-column: 1 / -1;
+		grid-row: 2;
+		width: 100%;
+		font-size: 16px;
+	}
+}

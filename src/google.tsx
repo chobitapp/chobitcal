@@ -6,7 +6,13 @@ import {
 	Show,
 	Loading,
 } from "solid-js";
-import { syncDays, routes, type Rule } from "./sync";
+import {
+	syncDays,
+	defaultBlockTitle,
+	blockTitleLimit,
+	routes,
+	type Rule,
+} from "./sync";
 import * as Dialog from "@kobalte/core/dialog";
 import * as Check from "@kobalte/core/checkbox";
 
@@ -26,6 +32,7 @@ type SyncStatus = {
 	done: number | null;
 	total: number | null;
 	automatic: number | null;
+	block_title: string;
 	enabled: number;
 	last_result: string | null;
 	last_success: number | null;
@@ -85,7 +92,7 @@ export function Google() {
 			<main class="wrap" id="main" tabindex="-1">
 				<Show when={new URLSearchParams(location.search).has("cleanup")}>
 					<p role="alert">
-						解除する前に、同期元・同期先を外して同期し、「予定あり」を削除してください。
+						解除する前に、同期元・同期先を外して同期し、生成した予定を削除してください。
 					</p>
 				</Show>
 				<Show when={new URLSearchParams(location.search).has("error")}>
@@ -188,15 +195,19 @@ function Connected(props: {
 		source,
 		target,
 	}));
+	const savedTitle = props.sync?.block_title ?? defaultBlockTitle;
 	function restoreDraft() {
 		try {
 			const raw = sessionStorage.getItem(draftKey);
-			if (!raw) return saved;
+			if (!raw) return;
 			sessionStorage.removeItem(draftKey);
 			const draft = JSON.parse(raw);
 			if (
 				Date.now() - draft.time < 600000 &&
 				JSON.stringify(saved) === draft.base &&
+				draft.baseTitle === savedTitle &&
+				typeof draft.title === "string" &&
+				draft.title.length <= blockTitleLimit &&
 				Array.isArray(draft.rules) &&
 				draft.rules.length === saved.length &&
 				saved.every(
@@ -206,13 +217,22 @@ function Connected(props: {
 						typeof draft.rules[i].target === "boolean",
 				)
 			)
-				return draft.rules as Rule[];
+				return { rules: draft.rules as Rule[], title: draft.title as string };
 		} catch {
 			/* OAuth also works without browser storage. */
 		}
-		return saved;
 	}
-	const [rules, setRules] = createSignal<Rule[]>(restoreDraft());
+	const draft = restoreDraft();
+	const [rules, setRules] = createSignal<Rule[]>(draft?.rules ?? saved);
+	const [title, setTitle] = createSignal(draft?.title ?? savedTitle);
+	const blockTitle = () => title().trim() || defaultBlockTitle;
+	const payload = () => ({ rules: rules(), blockTitle: blockTitle() });
+	function editTitle(value: string) {
+		setTitle(value);
+		setCounts([]);
+		setConfirmed("");
+		setMessage("");
+	}
 	const [review, setReview] = createSignal(false);
 	function rememberDraft() {
 		try {
@@ -221,6 +241,8 @@ function Connected(props: {
 				JSON.stringify({
 					time: Date.now(),
 					base: JSON.stringify(saved),
+					baseTitle: savedTitle,
+					title: title(),
 					rules: rules(),
 				}),
 			);
@@ -315,7 +337,7 @@ function Connected(props: {
 				setCounts([]);
 				const data = await request<{ counts: Count[]; fingerprint: string }>(
 					"preview",
-					rules(),
+					payload(),
 				);
 				setCounts(data.counts);
 				setConfirmed(data.fingerprint);
@@ -338,7 +360,7 @@ function Connected(props: {
 				setAutomatic(false);
 				setMessage("自動同期を停止しました。登録済みの予定は残ります。");
 			} else if (operation === "settings") {
-				await request("settings", rules());
+				await request("settings", payload());
 				setMessage("設定を保存しました。カレンダーへの書き込みはありません。");
 			} else {
 				const data = await request<{
@@ -346,7 +368,7 @@ function Connected(props: {
 					enabled: boolean;
 					total: number;
 				}>("sync", {
-					rules: rules(),
+					...payload(),
 					fingerprint: confirmed(),
 					automatic: automatic(),
 				});
@@ -601,8 +623,32 @@ function Connected(props: {
 					</table>
 				</Show>
 				<Show when={!needsAccount()}>
+					<div class="block-title">
+						<label for="block-title">同期する予定の件名</label>
+						<input
+							id="block-title"
+							aria-describedby="title-hint"
+							type="text"
+							value={title()}
+							maxlength={blockTitleLimit}
+							disabled={busy()}
+							placeholder={defaultBlockTitle}
+							onInput={(e) => editTitle(e.currentTarget.value)}
+							onBlur={() => setTitle(blockTitle())}
+						/>
+						<button
+							type="button"
+							class="plain"
+							disabled={busy() || title() === defaultBlockTitle}
+							onClick={() => editTitle(defaultBlockTitle)}
+						>
+							初期値に戻す
+						</button>
+					</div>
+				</Show>
+				<Show when={!needsAccount()}>
 					<p id="title-hint">
-						「予定あり」として登録し、元の件名・説明・参加者は転記しません。
+						件名は全同期先で共通です。機密情報は入力しないでください。元の件名・説明・参加者は転記しません。
 					</p>
 				</Show>
 				<details class="help">
@@ -756,7 +802,7 @@ function Connected(props: {
 									}
 								>
 									<Dialog.Description>
-										今後{syncDays}日間の「予定あり」を変更します。
+										今後{syncDays}日間 · 件名「{blockTitle()}」
 									</Dialog.Description>
 									<For each={counts()}>
 										{(row) => (

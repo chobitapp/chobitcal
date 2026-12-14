@@ -1,5 +1,7 @@
 export const syncDays = 30;
 export const syncUntil = (now: number) => now + syncDays * 86400000;
+export const defaultBlockTitle = "予定あり";
+export const blockTitleLimit = 60;
 
 export type Rule = { id: string; source: boolean; target: boolean };
 export type Entry = {

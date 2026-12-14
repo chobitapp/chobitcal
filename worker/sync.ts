@@ -4,7 +4,9 @@ import type {
 	MessageBatch,
 } from "@cloudflare/workers-types";
 import {
+	defaultBlockTitle,
 	syncUntil,
+	blockTitleLimit,
 	type Rule,
 	type Block,
 	type Entry,
@@ -96,9 +98,31 @@ export async function locked<T>(
 	}
 }
 
-export async function snapshot(env: Env, owner: string, input?: Rule[]) {
+export async function snapshot(
+	env: Env,
+	owner: string,
+	input?: Rule[],
+	proposedTitle?: string,
+) {
 	const db = env.DB,
 		now = Date.now();
+	const state = await db
+		.prepare("SELECT block_title FROM sync_state WHERE owner=?")
+		.bind(owner)
+		.first<{ block_title: string }>();
+	const savedTitle = state?.block_title ?? defaultBlockTitle;
+	const title = proposedTitle === undefined ? savedTitle : proposedTitle;
+	if (
+		typeof title !== "string" ||
+		title.length > blockTitleLimit ||
+		/[\p{Cc}\p{Zl}\p{Zp}]/u.test(title) ||
+		!title.trim()
+	)
+		throw new SyncError(
+			"件名は1〜" + blockTitleLimit + "文字の1行で入力してください。",
+		);
+	const blockTitle = title.trim();
+	const titleHash = await digest(blockTitle);
 	const accounts = (
 		await db
 			.prepare("SELECT * FROM accounts WHERE owner=? ORDER BY id")
@@ -180,7 +204,7 @@ export async function snapshot(env: Env, owner: string, input?: Rule[]) {
 			const marker = item.extendedProperties?.private?.chobitcal;
 			if (marker && markers.get(JSON.stringify([target, item.id])) !== marker)
 				throw new SyncError(
-					"同期先に管理情報が一致しない「予定あり」があります。重複を防ぐため、同期を停止しました。元の環境の同期記録を確認してください。",
+					"同期先に管理情報が一致しない同期予定があります。重複を防ぐため、同期を停止しました。元の環境の同期記録を確認してください。",
 				);
 		}
 	}
@@ -233,7 +257,15 @@ export async function snapshot(env: Env, owner: string, input?: Rule[]) {
 		if (!Number.isFinite(start) || !(end > start))
 			throw new SyncError("生成予定の日時を確認してください。");
 		versions.set(key(b), item.etag);
+		// Legacy copies have no hash and were always written as 予定あり.
+		// Comparing private metadata keeps source summaries out of Calendar API reads.
+		const previousHash = item.extendedProperties.private.chobitcalTitleHash;
+		const titleChanged =
+			previousHash === undefined
+				? blockTitle !== defaultBlockTitle
+				: previousHash !== titleHash;
 		const changed =
+			titleChanged ||
 			item.visibility !== "private" ||
 			item.transparency === "transparent" ||
 			item.reminders?.useDefault !== false ||
@@ -265,6 +297,8 @@ export async function snapshot(env: Env, owner: string, input?: Rule[]) {
 	const fingerprint = await digest(
 		JSON.stringify([
 			owner,
+			savedTitle,
+			blockTitle,
 			rules,
 			...[diff.create, diff.update, diff.remove].map((list) =>
 				list
@@ -276,6 +310,8 @@ export async function snapshot(env: Env, owner: string, input?: Rule[]) {
 		]),
 	);
 	return {
+		blockTitle,
+		titleHash,
 		accounts,
 		rules,
 		access,
@@ -293,6 +329,7 @@ type Approval = {
 	rules: Rule[];
 	fingerprint: string;
 	automatic: boolean;
+	blockTitle?: string;
 };
 type Job = {
 	id: string;
@@ -336,7 +373,7 @@ async function prepareJob(
 ) {
 	const { owner, id } = job,
 		db = env.DB;
-	const s = await snapshot(env, owner, approval?.rules);
+	const s = await snapshot(env, owner, approval?.rules, approval?.blockTitle);
 	if (approval && s.fingerprint !== approval.fingerprint)
 		throw new SyncError(conflict);
 	const { diff } = s;
@@ -362,7 +399,9 @@ async function prepareJob(
 					.bind(+r.source, +r.target, owner, r.id),
 			);
 		statements.push(
-			db.prepare("UPDATE sync_state SET enabled=0 WHERE owner=?").bind(owner),
+			db
+				.prepare("UPDATE sync_state SET enabled=0,block_title=? WHERE owner=?")
+				.bind(s.blockTitle, owner),
 		);
 	}
 	const desired = new Set(diff.next.map(key));
@@ -498,10 +537,10 @@ async function applyChunk(env: Env, job: Job, guard: () => Promise<void>) {
 	const target = tasks[0].target;
 	const account = await db
 		.prepare(
-			"SELECT ciphertext FROM accounts WHERE owner=? AND accounts.id=? AND writable=1",
+			"SELECT ciphertext,block_title FROM accounts JOIN sync_state USING(owner) WHERE owner=? AND accounts.id=? AND writable=1",
 		)
 		.bind(owner, target)
-		.first<{ ciphertext: string }>();
+		.first<{ ciphertext: string; block_title: string }>();
 	if (!account) throw new SyncError("同期先の書き込み権限を確認してください。");
 	const refresh_token = await unseal(
 		env.TOKEN_KEY,
@@ -534,7 +573,12 @@ async function applyChunk(env: Env, job: Job, guard: () => Promise<void>) {
 			),
 		);
 	}
-	await writeBlocks(access_token, tasks);
+	await writeBlocks(
+		access_token,
+		tasks,
+		account.block_title,
+		await digest(account.block_title),
+	);
 	await guard();
 	job.done += tasks.length;
 	const updates = tasks.map((b) =>

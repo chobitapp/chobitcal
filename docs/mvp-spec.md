@@ -58,10 +58,10 @@ A社の予定を取り消すと、B社・C社の10:00〜11:00だけが消える�
 
 - [Events.list](https://developers.google.com/workspace/calendar/api/v3/reference/events/list) で対象カレンダーを全ページ取得する。繰り返しは singleEvents=true で展開。fields で識別子・時刻・状態・本人の回答判定・管理印などに絞り、maxAttendees=1 を併用する。元予定を区別できる情報が必要なため、FreeBusyは公開予約側で使う。
 - 対応キーは「所有者、元カレンダー、元イベント、同期先カレンダー」。繰り返しは各回のイベントIDを使う。時刻やタイトルで照合しない。D1の一意制約で同じ対応の二重作成を防ぐ。
-- [Events.insert](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert) に渡す内容は許可した項目だけで組み立てる。件名は「予定あり」、visibility=private、transparency=opaque、reminders.useDefault=false、個別通知・参加者なし。説明、場所、会議URL、元の所属や識別子を転記しない。
+- [Events.insert](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert) に渡す内容は許可した項目だけで組み立てる。件名は利用者が指定する全同期先共通の固定文字列（初期値「予定あり」）、visibility=private、transparency=opaque、reminders.useDefault=false、個別通知・参加者なし。説明、場所、会議URL、元の所属や識別子を転記しない。
 - extendedProperties.private にはアプリの管理印とランダムな対応IDだけを入れる。管理印のある予定は再転送しない。更新・削除はDBの対応と同期先イベントID、管理印が一致するものに限る。不一致は要確認として保護する。
 - 実行を所有者単位で直列化する。作成前に対応と発行済みのGoogle用イベントIDを保存し、通信切断時は同じIDを照会して復旧する。結果不明のまま別IDで再作成しない。通常の再実行で差分がなければ書き込みはゼロ。
-- 同期先で手動削除された場合、元予定が有効なら次回に新しいIDで復元する。時刻や件名の編集も元に戻す。元予定には一切書き戻さない。
+- 同期先で手動削除された場合、元予定が有効なら次回に新しいIDで復元する。設定した件名の変更は、非公開の拡張プロパティに保存したハッシュで判定し、次回同期時に既存の対象にも反映する。手動の件名編集だけでは更新を行わない。元予定には一切書き戻さない。
 - 取得失敗やページ欠落時は、その回の書き込み全体を見送る。書き込み途中の失敗は成功分を記録し、次回差分から再試行。権限切れは再連携を案内する。失敗を「予定なし」と扱わない。
 - 一時停止では既存ブロックを維持する。同期方向の解除では不要になる未来・進行中の管理対象だけを削除する。アカウント解除は清掃後にトークンを破棄。権限失効で清掃できないときは残存先と件数を示し、再連携または残存を了承した解除を選べるようにする。
 

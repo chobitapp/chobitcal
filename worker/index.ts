@@ -104,7 +104,7 @@ app.use("/api/*", async (c, next) => {
 });
 const syncStatus = (env: Env, owner: string) =>
 	env.DB.prepare(
-		"SELECT enabled,last_result,last_success,done,total,automatic FROM sync_state LEFT JOIN sync_jobs USING(owner) WHERE owner=?",
+		"SELECT enabled,last_result,last_success,block_title,done,total,automatic FROM sync_state LEFT JOIN sync_jobs USING(owner) WHERE owner=?",
 	)
 		.bind(owner)
 		.first();
@@ -325,9 +325,17 @@ app.post("/api/:operation{preview|settings|sync}", async (c) => {
 		db = c.env.DB;
 	const operation = c.req.param("operation");
 	const body = await c.req
-		.json<{ rules: Rule[]; fingerprint: string; automatic: boolean }>()
+		.json<{
+			rules: Rule[];
+			fingerprint: string;
+			automatic: boolean;
+			blockTitle?: string;
+		}>()
 		.catch(() => null);
-	const rules = operation === "sync" ? body?.rules : body;
+	// Older clients send the preview/settings rules as an array.
+	const rules =
+		Array.isArray(body) && operation !== "sync" ? body : body?.rules;
+	const blockTitle = body?.blockTitle;
 	if (!Array.isArray(rules))
 		return c.json({ error: "設定を確認してください。" }, 400);
 	try {
@@ -347,11 +355,12 @@ app.post("/api/:operation{preview|settings|sync}", async (c) => {
 				rules,
 				fingerprint: body.fingerprint,
 				automatic: body.automatic,
+				blockTitle,
 			});
 			return c.json(job, job.total ? 202 : 200);
 		}
 		return await locked(c.env, owner, async () => {
-			const s = await snapshot(c.env, owner, rules);
+			const s = await snapshot(c.env, owner, rules, blockTitle);
 			if (operation === "settings") {
 				if (
 					(await db
@@ -361,16 +370,18 @@ app.post("/api/:operation{preview|settings|sync}", async (c) => {
 					s.mapped.size
 				)
 					throw new SyncError("同期を実行して設定を変更してください。");
-				if (s.rules.length)
-					await db.batch(
-						s.rules.map((r) =>
-							db
-								.prepare(
-									"UPDATE accounts SET source=?,target=? WHERE owner=? AND id=?",
-								)
-								.bind(+r.source, +r.target, owner, r.id),
-						),
-					);
+				await db.batch([
+					...s.rules.map((r) =>
+						db
+							.prepare(
+								"UPDATE accounts SET source=?,target=? WHERE owner=? AND id=?",
+							)
+							.bind(+r.source, +r.target, owner, r.id),
+					),
+					db
+						.prepare("UPDATE sync_state SET block_title=? WHERE owner=?")
+						.bind(s.blockTitle, owner),
+				]);
 				return c.json({ ok: true });
 			}
 			return c.json({ counts: s.counts, fingerprint: s.fingerprint });
