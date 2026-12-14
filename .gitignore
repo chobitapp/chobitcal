@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.cloudflare/
+.dev.vars*
+.env*
+.DS_Store
+
+# Local OAuth credentials, review materials and recordings
+client_secret*.json
+credentials.json
+/docs/oauth-*
+*.webm
+*.mov
+*.mp4
+*.sqlite
+*.sqlite-*
