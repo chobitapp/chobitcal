@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
-import type { D1Database } from "@cloudflare/workers-types";
+
 import {
 	scope,
 	token,
@@ -11,12 +11,18 @@ import {
 	nonce,
 	digest,
 	GoogleFailure,
-	type Secrets,
 } from "./google.ts";
-import { locked, execute, scheduled, snapshot, SyncError } from "./sync.ts";
+import {
+	queue,
+	type Env,
+	locked,
+	execute,
+	scheduled,
+	snapshot,
+	SyncError,
+} from "./sync.ts";
 import { type Rule } from "../src/sync.ts";
 
-type Env = Secrets & { DB: D1Database; SYNC_MODE?: string };
 type Session = { email: string; owner: string; hash: string };
 type Account = {
 	id: string;
@@ -39,18 +45,20 @@ const cookie = (env: Env, maxAge: number) => ({
 	maxAge,
 });
 app.onError((err, c) =>
-	c.req.path === "/api/oauth/callback"
-		? c.redirect(
-				failure +
-					"&step=" +
-					(c.get("step") ?? "state") +
-					(err instanceof GoogleFailure
-						? "-" + err.message
-						: err instanceof TypeError
-							? "-network"
-							: "-other"),
-			)
-		: c.json({ error: "処理に失敗しました。再試行してください。" }, 500),
+	err instanceof SyncError
+		? c.json({ error: err.message }, 409)
+		: c.req.path === "/api/oauth/callback"
+			? c.redirect(
+					failure +
+						"&step=" +
+						(c.get("step") ?? "state") +
+						(err instanceof GoogleFailure
+							? "-" + err.message
+							: err instanceof TypeError
+								? "-network"
+								: "-other"),
+				)
+			: c.json({ error: "処理に失敗しました。再試行してください。" }, 500),
 );
 app.use("/api/*", async (c, next) => {
 	c.header("Cache-Control", "no-store");
@@ -94,6 +102,15 @@ app.use("/api/*", async (c, next) => {
 		return c.json({ error: "ログインしてください。" }, 401);
 	await next();
 });
+const syncStatus = (env: Env, owner: string) =>
+	env.DB.prepare(
+		"SELECT enabled,last_result,last_success,done,total,automatic FROM sync_state LEFT JOIN sync_jobs USING(owner) WHERE owner=?",
+	)
+		.bind(owner)
+		.first();
+app.get("/api/progress", async (c) =>
+	c.json({ sync: await syncStatus(c.env, c.get("session")!.owner) }),
+);
 app.get("/api/status", async (c) => {
 	const session = c.get("session");
 	if (!session) return c.json({ configured: true, authenticated: false });
@@ -120,11 +137,7 @@ app.get("/api/status", async (c) => {
 					.bind(session.owner, session.owner, session.owner)
 					.first<{ n: number }>()
 			)?.n ?? 0,
-		sync: await c.env.DB.prepare(
-			"SELECT enabled,last_result,last_success FROM sync_state WHERE owner=?",
-		)
-			.bind(session.owner)
-			.first(),
+		sync: await syncStatus(c.env, session.owner),
 		accounts: results.map((a) => ({
 			...a,
 			source: !!a.source,
@@ -330,13 +343,12 @@ app.post("/api/:operation{preview|settings|sync}", async (c) => {
 				typeof body.automatic !== "boolean"
 			)
 				return c.json({ error: "件数を確認してください。" }, 400);
-			return c.json(
-				await execute(c.env, owner, {
-					rules,
-					fingerprint: body.fingerprint,
-					automatic: body.automatic,
-				}),
-			);
+			const job = await execute(c.env, owner, {
+				rules,
+				fingerprint: body.fingerprint,
+				automatic: body.automatic,
+			});
+			return c.json(job, job.total ? 202 : 200);
 		}
 		return await locked(c.env, owner, async () => {
 			const s = await snapshot(c.env, owner, rules);
@@ -376,4 +388,4 @@ app.post("/api/:operation{preview|settings|sync}", async (c) => {
 	}
 });
 export { app };
-export default { fetch: app.fetch, scheduled };
+export default { fetch: app.fetch, scheduled, queue };

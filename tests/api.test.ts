@@ -2,6 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
+import {
+	consume,
+	type Env,
+	scheduled as enqueueScheduled,
+} from "../worker/sync.ts";
 import { app } from "../worker/index.ts";
 import { scope, writeScope, unseal } from "../worker/google.ts";
 
@@ -10,6 +15,7 @@ function fixture() {
 	const db = new DatabaseSync(":memory:");
 	db.exec(readFileSync("migrations/0001_accounts.sql", "utf8"));
 	db.exec(readFileSync("migrations/0002_sync.sql", "utf8"));
+	db.exec(readFileSync("migrations/0004_sync_jobs.sql", "utf8"));
 	function prepare(sql: string) {
 		return {
 			bind(...args: (string | number | null)[]) {
@@ -22,7 +28,16 @@ function fixture() {
 			},
 		};
 	}
+	const tickets: { id: string; cursor: number }[] = [];
 	const env = {
+		SYNC_QUEUE: {
+			async send(body: (typeof tickets)[number]) {
+				tickets.push(body);
+			},
+			async sendBatch(messages: { body: (typeof tickets)[number] }[]) {
+				tickets.push(...messages.map((m) => m.body));
+			},
+		},
 		DB: {
 			prepare,
 			batch: (rows: { run: () => unknown }[]) => rows.map((r) => r.run()),
@@ -64,7 +79,23 @@ function fixture() {
 		assert.ok(params.get("code_challenge"));
 		return "oauth/callback?code=test&state=" + params.get("state");
 	}
-	return { call, start, db, env };
+	const runtime = env as unknown as Env;
+	async function drain() {
+		let failure: unknown;
+		while (tickets.length) {
+			try {
+				await consume(runtime, tickets.shift()!, 4);
+			} catch (e) {
+				failure ??= e;
+			}
+		}
+		if (failure) throw failure;
+	}
+	async function scheduled() {
+		await enqueueScheduled(null, runtime);
+		await drain();
+	}
+	return { call, start, db, env, tickets, runtime, drain, scheduled };
 }
 
 test("確認済みメールによる認証、ワンタイムstate、暗号化、再連携、全ページ集計、取得失敗", async (t) => {
@@ -170,11 +201,9 @@ test("確認済みメールによる認証、ワンタイムstate、暗号化、
 });
 
 test("手動同期と定期実行が同じ対応を使い、応答喪失・競合・手動削除から復旧する", async (t) => {
-	const { db, env } = fixture();
+	const { db, env, drain, scheduled } = fixture();
 	const { seal } = await import("../worker/google.ts");
-	const { execute, snapshot, scheduled, locked } = await import(
-		"../worker/sync.ts"
-	);
+	const { execute, snapshot, locked } = await import("../worker/sync.ts");
 	const runtime = env as unknown as Parameters<typeof execute>[0];
 	for (const id of ["a", "b"]) {
 		const encrypted = await seal(env.TOKEN_KEY, "owner:" + id, id);
@@ -259,8 +288,11 @@ test("手動同期と定期実行が同じ対応を使い、応答喪失・競�
 		const { fingerprint, rules } = await snapshot(runtime, "owner");
 		return { rules, fingerprint, automatic: true };
 	};
-	const run = async () => execute(runtime, "owner", await approve());
-	await scheduled(null, runtime);
+	const run = async () => {
+		await execute(runtime, "owner", await approve());
+		await drain();
+	};
+	await scheduled();
 	await assert.rejects(run(), /書き込み/);
 	assert.equal(methods.length, 0);
 	db.prepare("UPDATE accounts SET writable=1 WHERE id='b'").run();
@@ -275,27 +307,27 @@ test("手動同期と定期実行が同じ対応を使い、応答喪失・競�
 	await run();
 	assert.deepEqual(methods, ["POST"]);
 	db.exec("SAVEPOINT missing_mapping; DELETE FROM blocks");
-	await assert.rejects(scheduled(null, runtime), /重複/);
+	await assert.rejects(scheduled(), /重複/);
 	assert.deepEqual(methods, ["POST"]);
 	db.exec("ROLLBACK TO missing_mapping; RELEASE missing_mapping");
 	offset = 120000;
-	await scheduled(null, runtime);
+	await scheduled();
 	assert.deepEqual(methods, ["POST", "PATCH"]);
 	const old = [...remote.keys()][0];
 	remote.clear();
-	await scheduled(null, runtime);
+	await scheduled();
 	assert.equal(remote.has(old), false);
 	const generated = [...remote.values()][0];
 	const marker = generated.extendedProperties.private.chobitcal;
 	generated.extendedProperties.private.chobitcal = "other";
-	await assert.rejects(scheduled(null, runtime), /管理情報/);
+	await assert.rejects(scheduled(), /管理情報/);
 	generated.extendedProperties.private.chobitcal = marker;
 	source = false;
 	failRead = true;
-	await assert.rejects(scheduled(null, runtime), /取得/);
+	await assert.rejects(scheduled(), /取得/);
 	assert.equal(remote.size, 1);
 	failRead = false;
-	await scheduled(null, runtime);
+	await scheduled();
 	assert.deepEqual(methods, ["POST", "PATCH", "POST", "DELETE"]);
 	assert.equal(remote.size, 0);
 	assert.equal(db.prepare("SELECT count(*) AS n FROM blocks").get()?.n, 0);
@@ -493,15 +525,11 @@ test("本番で異なる利用者がログインし、自分の連携先だけ�
 });
 
 test("定期同期は失敗した利用者の後も続き、停止中の利用者を処理しない", async () => {
-	const { scheduled } = await import("../worker/sync.ts");
-	const { env, db } = fixture();
+	const { scheduled, db } = fixture();
 	db.exec(
 		"INSERT INTO sync_state(owner,admin,enabled) VALUES('a','old',1),('b','',1),('c','',0); INSERT INTO blocks(owner,source,event,target,remote,marker,start,end,pending) VALUES('a','foreign','event','target','remote','marker',1,2,0)",
 	);
-	await assert.rejects(
-		scheduled(null, env as unknown as Parameters<typeof scheduled>[1]),
-		/初回/,
-	);
+	await assert.rejects(scheduled(), /初回/);
 	assert.ok(
 		db.prepare("SELECT last_success FROM sync_state WHERE owner='b'").get()
 			?.last_success,
@@ -509,6 +537,198 @@ test("定期同期は失敗した利用者の後も続き、停止中の利用�
 	assert.equal(
 		db.prepare("SELECT last_result FROM sync_state WHERE owner='c'").get()
 			?.last_result,
+		null,
+	);
+	db.close();
+});
+
+test("30日分の100件を分割し、部分成功・再配信・送信漏れがあっても一度だけ作成する", async (t) => {
+	const { db, call, start, env, runtime, tickets, drain } = fixture();
+	const { seal } = await import("../worker/google.ts");
+	const { queue } = await import("../worker/sync.ts");
+	const now = Date.now();
+	for (const id of ["a", "b"])
+		db.prepare(
+			"INSERT INTO accounts(owner,id,email,ciphertext,source,target,writable) VALUES('me',?,?,?,?,?,1)",
+		).run(
+			id,
+			id + "@example.com",
+			await seal(env.TOKEN_KEY, "me:" + id, id),
+			+(id === "a"),
+			+(id === "b"),
+		);
+	db.prepare(
+		"INSERT INTO blocks(owner,source,event,target,remote,marker,start,end,pending) VALUES('me','a','later','b','future','keep',?,?,0)",
+	).run(now + 35 * 86400000, now + 36 * 86400000);
+	const items = Array.from({ length: 100 }, (_, i) => ({
+		id: "original-" + i,
+		start: { dateTime: new Date(now + 3600000 + i * 60000).toISOString() },
+		end: { dateTime: new Date(now + 7200000 + i * 60000).toISOString() },
+	}));
+	const remote = new Map<string, any>();
+	let batches = 0;
+	t.mock.method(
+		globalThis,
+		"fetch",
+		async (url: string, options: RequestInit) => {
+			if (url.endsWith("/token"))
+				return Response.json({
+					access_token:
+						new URLSearchParams(String(options.body)).get("refresh_token") ??
+						"login",
+				});
+			if (url.endsWith("/userinfo"))
+				return Response.json({
+					sub: "me",
+					email: env.ADMIN_EMAIL,
+					email_verified: true,
+				});
+			const u = new URL(url);
+			if (u.pathname.endsWith("/events")) {
+				assert.equal(
+					Date.parse(u.searchParams.get("timeMax")!) -
+						Date.parse(u.searchParams.get("timeMin")!),
+					30 * 86400000,
+				);
+				return Response.json({
+					items:
+						new Headers(options.headers).get("Authorization") === "Bearer a"
+							? items
+							: [...remote.values()],
+				});
+			}
+			if (u.pathname !== "/batch/calendar/v3") {
+				const id = u.pathname.split("/").pop()!;
+				assert.ok(remote.has(id));
+				return Response.json(remote.get(id));
+			}
+			const ids = [
+				...String(options.body).matchAll(/GET [^ ]+?events\/(\w+)\?/g),
+			].map((m) => m[1]);
+			if (ids.length) {
+				const parts = ids
+					.map(
+						(id) =>
+							"--look\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 200 OK\r\n\r\n" +
+							JSON.stringify(remote.get(id)) +
+							"\r\n",
+					)
+					.join("");
+				return new Response(parts + "--look--\r\n", {
+					headers: { "Content-Type": "multipart/mixed; boundary=look" },
+				});
+			}
+			batches++;
+			const requests = String(options.body)
+				.split("\r\n")
+				.filter((line) => line.startsWith("{"))
+				.map((line) => JSON.parse(line));
+			assert.equal(requests.length, 20);
+			const response =
+				requests
+					.map((body, i) => {
+						const status =
+							batches === 1 && i === 1 ? 429 : remote.has(body.id) ? 409 : 200;
+						if (status === 200) remote.set(body.id, { ...body, etag: "v1" });
+						return [
+							"--reply",
+							"Content-Type: application/http",
+							"Content-ID: <response-item-" + i + ">",
+							"",
+							"HTTP/1.1 " + status + " Test",
+							"Content-Type: application/json",
+							"",
+							JSON.stringify({ id: body.id }),
+							"",
+						].join("\r\n");
+					})
+					.join("") + "--reply--\r\n";
+			return new Response(response, {
+				headers: { "Content-Type": 'multipart/mixed; boundary="reply"' },
+			});
+		},
+	);
+	await call(await start("login"));
+	const rules = [
+		{ id: "a", source: true, target: false },
+		{ id: "b", source: false, target: true },
+	];
+	const preview = (await (
+		await call("preview", JSON.stringify(rules))
+	).json()) as { fingerprint: string; counts: unknown };
+	assert.deepEqual(preview.counts, [
+		{ id: "b", count: 100, create: 100, update: 0, remove: 0 },
+	]);
+	const body = JSON.stringify({
+		rules,
+		automatic: true,
+		fingerprint: preview.fingerprint,
+	});
+	assert.equal((await call("sync", body)).status, 202);
+	assert.equal(remote.size, 0);
+	assert.equal((await call("sync", body)).ok, false);
+	const progress = async () =>
+		(
+			(await (await call("progress")).json()) as {
+				sync: { done: number | null; total: number; enabled: number };
+			}
+		).sync;
+	assert.equal((await progress()).total, 100);
+	const first = tickets.shift()!;
+	assert.deepEqual(Object.keys(first).sort(), ["cursor", "id"]);
+	let retry = false;
+	await queue(
+		{
+			messages: [
+				{
+					body: first,
+					attempts: 1,
+					retry() {
+						retry = true;
+					},
+					ack() {
+						assert.fail();
+					},
+				},
+			],
+		} as unknown as Parameters<typeof queue>[0],
+		runtime,
+	);
+	assert.ok(retry);
+	assert.equal((await progress()).done, 0);
+	await consume(runtime, first, 2);
+	assert.equal((await progress()).done, 20);
+	await consume(runtime, first, 3);
+	assert.equal(batches, 2);
+	tickets.length = 0;
+	db.prepare("UPDATE sync_jobs SET updated=?").run(Date.now() - 180000);
+	await enqueueScheduled(null, runtime);
+	assert.equal(tickets.length, 1);
+	await drain();
+	assert.equal(remote.size, 100);
+	assert.equal(batches, 6);
+	assert.equal((await progress()).done, null);
+	assert.equal((await progress()).enabled, 1);
+	assert.equal(
+		db.prepare("SELECT count(*) AS n FROM blocks WHERE pending=0").get()?.n,
+		101,
+	);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM sync_chunks").get()?.n, 0);
+	db.close();
+});
+
+test("期限切れのジョブはGoogleに書き込まず終了し、古いメッセージは無視する", async () => {
+	const { db, runtime, call, tickets } = fixture();
+	assert.equal((await call("progress")).status, 401);
+	db.exec("INSERT INTO sync_state(owner,admin,enabled) VALUES('a','',1)");
+	await enqueueScheduled(null, runtime);
+	const ticket = tickets.shift()!;
+	db.exec("UPDATE sync_jobs SET updated=0");
+	await assert.rejects(consume(runtime, ticket, 1), /再開期限/);
+	await consume(runtime, ticket, 2);
+	assert.equal(db.prepare("SELECT count(*) AS n FROM sync_jobs").get()?.n, 0);
+	assert.equal(
+		db.prepare("SELECT last_success FROM sync_state").get()?.last_success,
 		null,
 	);
 	db.close();

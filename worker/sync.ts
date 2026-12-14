@@ -1,5 +1,10 @@
-import type { D1Database } from "@cloudflare/workers-types";
+import type {
+	D1Database,
+	Queue,
+	MessageBatch,
+} from "@cloudflare/workers-types";
 import {
+	syncUntil,
 	type Rule,
 	type Block,
 	type Entry,
@@ -15,11 +20,18 @@ import {
 	unseal,
 	token,
 	readEntries,
-	lookup,
-	writeBlock,
+	lookupMany,
+	writeBlocks,
+	type Write,
+	GoogleFailure,
 } from "./google.ts";
 
-type Env = Secrets & { DB: D1Database; SYNC_MODE?: string };
+type Ticket = { id: string; cursor: number };
+export type Env = Secrets & {
+	SYNC_QUEUE: Pick<Queue<Ticket>, "send" | "sendBatch">;
+	DB: D1Database;
+	SYNC_MODE?: string;
+};
 type Mapping = Block & { remote: string; marker: string; pending: number };
 type Account = {
 	id: string;
@@ -36,13 +48,16 @@ export async function locked<T>(
 	env: Env,
 	owner: string,
 	action: (guard: () => Promise<void>) => Promise<T>,
+	jobId?: string,
 ) {
 	const db = env.DB,
 		lease = nonce();
 	const lock = await db
-		.prepare(`INSERT INTO sync_state(owner,admin,lease,expires) VALUES(?,?,?,?)
+		.prepare(
+			`INSERT INTO sync_state(owner,admin,lease,expires) VALUES(?,?,?,?)
  ON CONFLICT(owner) DO UPDATE SET lease=excluded.lease,expires=excluded.expires
- WHERE expires<=? RETURNING owner`)
+ WHERE expires<=? RETURNING owner`,
+		)
 		.bind(
 			owner,
 			"", // Legacy NOT NULL column. Ownership is determined by Google sub.
@@ -64,6 +79,12 @@ export async function locked<T>(
 			throw new SyncError("同期の実行期限を過ぎました。再試行してください。");
 	};
 	try {
+		const active = await db
+			.prepare("SELECT id FROM sync_jobs WHERE owner=?")
+			.bind(owner)
+			.first<{ id: string }>();
+		if (active?.id !== jobId)
+			throw new SyncError("同期処理中です。完了までお待ちください。");
 		return await action(guard);
 	} finally {
 		await db
@@ -136,9 +157,10 @@ export async function snapshot(env: Env, owner: string, input?: Rule[]) {
 			const events = new Map<string, EventItem>();
 			observed.set(a.id, events);
 			entries.push(...(await readEntries(access_token, a.id, now, events)));
-		} catch {
+		} catch (cause) {
 			throw new SyncError(
 				a.email + " の取得に失敗しました。再試行または再連携してください。",
+				{ cause },
 			);
 		}
 	}
@@ -163,19 +185,34 @@ export async function snapshot(env: Env, owner: string, input?: Rule[]) {
 		}
 	}
 	const mapped = new Map(rows.map((b) => [key(b), b]));
+	// Preserve legacy copies beyond the window unless their route was explicitly removed
+	// or their source moved back into the active window.
+	const activeKeys = new Set(plan(rules, entries, [], now, true).next.map(key));
 	const existing: Block[] = [],
 		stale: Mapping[] = [];
 	const versions = new Map<string, string>();
-	for (const b of rows) {
-		const accessToken = access.get(b.target);
-		if (!accessToken) throw new SyncError("連携情報を確認してください。");
-		if (b.end <= now && !b.pending && !observed.get(b.target)?.has(b.remote)) {
-			stale.push(b);
+	const relevant = rows.filter(
+		(b) =>
+			b.start < syncUntil(now) ||
+			activeKeys.has(key(b)) ||
+			!links.some((l) => l.target === b.target && l.sources.includes(b.source)),
+	);
+	const missing = new Map<string, string[]>();
+	for (const b of relevant) {
+		if (observed.get(b.target)?.has(b.remote) || (b.end <= now && !b.pending))
 			continue;
-		}
-		const item =
-			observed.get(b.target)?.get(b.remote) ??
-			(await lookup(accessToken, b.remote));
+		const ids = missing.get(b.target) ?? [];
+		ids.push(b.remote);
+		missing.set(b.target, ids);
+	}
+	for (const [target, ids] of missing) {
+		const accessToken = access.get(target);
+		if (!accessToken) throw new SyncError("連携情報を確認してください。");
+		for (const [id, item] of await lookupMany(accessToken, ids))
+			observed.get(target)!.set(id, item);
+	}
+	for (const b of relevant) {
+		const item = observed.get(b.target)?.get(b.remote);
 		if (!item) {
 			stale.push(b);
 			continue;
@@ -252,163 +289,365 @@ export async function snapshot(env: Env, owner: string, input?: Rule[]) {
 	};
 }
 
-export async function execute(
+type Approval = {
+	rules: Rule[];
+	fingerprint: string;
+	automatic: boolean;
+};
+type Job = {
+	id: string;
+	owner: string;
+	automatic: number;
+	total: number | null;
+	done: number;
+	result: string | null;
+	updated: number;
+};
+type Task = Block & Write;
+const chunkSize = 20;
+const failed =
+	"同期を完了できませんでした。件数を再確認して再試行してください。";
+const getJob = (env: Env, id: string) =>
+	env.DB.prepare("SELECT * FROM sync_jobs WHERE id=?").bind(id).first<Job>();
+
+function finish(env: Env, job: Job, error?: string) {
+	const db = env.DB;
+	return [
+		error
+			? db
+					.prepare("UPDATE sync_state SET last_result=? WHERE owner=?")
+					.bind(error, job.owner)
+			: db
+					.prepare(
+						"UPDATE sync_state SET enabled=?,last_success=?,last_result=? WHERE owner=?",
+					)
+					.bind(job.automatic, Date.now(), job.result, job.owner),
+		db.prepare("DELETE FROM sync_jobs WHERE id=?").bind(job.id),
+	];
+}
+
+// Store the exact approved changes. A continuation never recomputes the plan
+// or expands the set of approved deletions.
+async function prepareJob(
 	env: Env,
-	owner: string,
-	approval?: { rules: Rule[]; fingerprint: string; automatic: boolean },
+	job: Job,
+	guard: () => Promise<void>,
+	approval?: Approval,
 ) {
-	return locked(env, owner, async (guard) => {
-		const db = env.DB;
-		if (
-			!approval &&
-			!(await db
-				.prepare("SELECT owner FROM sync_state WHERE owner=? AND enabled=1")
-				.bind(owner)
-				.first())
-		)
-			return;
-		try {
-			const s = await snapshot(env, owner, approval?.rules);
-			if (approval && s.fingerprint !== approval.fingerprint)
-				throw new SyncError(conflict);
-			const { diff } = s;
-			const needed = new Set([
-				...s.rules.filter((r) => r.target).map((r) => r.id),
-				...diff.remove.map((b) => b.target),
-			]);
-			for (const a of s.accounts) {
-				if (!needed.has(a.id)) continue;
-				if (!a.writable)
-					throw new SyncError(a.email + " の書き込みを許可してください。");
-				if (!s.access.has(a.id))
-					throw new SyncError("同期先の連携を確認してください。");
-			}
-			await guard();
-			if (approval)
-				await db.batch([
-					...s.rules.map((r) =>
-						db
-							.prepare(
-								"UPDATE accounts SET source=?,target=? WHERE owner=? AND id=?",
-							)
-							.bind(+r.source, +r.target, owner, r.id),
-					),
-					db
-						.prepare("UPDATE sync_state SET enabled=0 WHERE owner=?")
-						.bind(owner),
-				]);
-			const forget = (b: Mapping) =>
+	const { owner, id } = job,
+		db = env.DB;
+	const s = await snapshot(env, owner, approval?.rules);
+	if (approval && s.fingerprint !== approval.fingerprint)
+		throw new SyncError(conflict);
+	const { diff } = s;
+	const needed = new Set([
+		...s.rules.filter((r) => r.target).map((r) => r.id),
+		...diff.remove.map((b) => b.target),
+	]);
+	for (const a of s.accounts) {
+		if (!needed.has(a.id)) continue;
+		if (!a.writable)
+			throw new SyncError(a.email + " の書き込みを許可してください。");
+		if (!s.access.has(a.id))
+			throw new SyncError("同期先の連携を確認してください。");
+	}
+	const statements = [];
+	if (approval) {
+		for (const r of s.rules)
+			statements.push(
+				db
+					.prepare(
+						"UPDATE accounts SET source=?,target=? WHERE owner=? AND id=?",
+					)
+					.bind(+r.source, +r.target, owner, r.id),
+			);
+		statements.push(
+			db.prepare("UPDATE sync_state SET enabled=0 WHERE owner=?").bind(owner),
+		);
+	}
+	const desired = new Set(diff.next.map(key));
+	for (const row of s.stale) {
+		if (!desired.has(key(row)))
+			statements.push(
 				db
 					.prepare("DELETE FROM blocks WHERE owner=? AND target=? AND remote=?")
-					.bind(owner, b.target, b.remote);
-			const desired = new Map(diff.next.map((b) => [key(b), b]));
-			for (const row of s.stale) {
-				if (!desired.has(key(row))) await forget(row).run();
-			}
-			for (const [kind, method] of [
-				["create", "POST"],
-				["update", "PATCH"],
-				["remove", "DELETE"],
-			] as const) {
-				for (const b of diff[kind]) {
-					await guard();
-					const old = s.mapped.get(key(b));
-					let row = old;
-					if (kind === "create") {
-						// Reserve before contacting Google. A retry reuses the ID until creation is confirmed.
-						if (!old?.pending) {
-							row = {
-								...b,
-								remote: crypto.randomUUID().replaceAll("-", ""),
-								marker: nonce(),
-								pending: 1,
-							};
-							await db
-								.prepare(`INSERT INTO blocks(owner,source,event,target,remote,marker,start,end) VALUES(?,?,?,?,?,?,?,?)
-     ON CONFLICT(owner,source,event,target) DO UPDATE SET remote=excluded.remote,marker=excluded.marker,start=excluded.start,end=excluded.end,pending=1`)
-								.bind(
-									owner,
-									b.source,
-									b.event,
-									b.target,
-									row.remote,
-									row.marker,
-									b.start,
-									b.end,
-								)
-								.run();
-						}
-					}
-					if (!row) throw Error("missing mapping");
-					await writeBlock(
-						s.access.get(b.target)!,
-						method,
-						{ ...row, ...b },
-						s.versions.get(key(b)),
-					);
-					if (kind === "remove") await forget(row).run();
-					else
-						await db
-							.prepare(
-								"UPDATE blocks SET pending=0,start=?,end=? WHERE owner=? AND target=? AND remote=?",
-							)
-							.bind(b.start, b.end, owner, b.target, row.remote)
-							.run();
-				}
-			}
-			for (const row of s.mapped.values()) {
-				if (row.pending && s.versions.has(key(row)) && desired.has(key(row)))
-					await db
-						.prepare(
-							"UPDATE blocks SET pending=0 WHERE owner=? AND remote=? AND target=?",
-						)
-						.bind(owner, row.remote, row.target)
-						.run();
-			}
-			await guard();
-			const message =
-				"作成 " +
-				diff.create.length +
-				"件・更新 " +
-				diff.update.length +
-				"件・削除 " +
-				diff.remove.length +
-				"件";
-			const enabled = approval ? approval.automatic : true;
-			await db
-				.prepare(
-					"UPDATE sync_state SET enabled=?,last_success=?,last_result=? WHERE owner=?",
-				)
-				.bind(+enabled, Date.now(), message, owner)
-				.run();
-			return { message, enabled };
-		} catch (e) {
-			const error =
-				e instanceof SyncError
-					? e.message
-					: "同期を完了できませんでした。件数を再確認して再試行してください。";
-			await db
-				.prepare("UPDATE sync_state SET last_result=? WHERE owner=?")
-				.bind(error, owner)
-				.run();
-			throw new SyncError(error);
+					.bind(owner, row.target, row.remote),
+			);
+	}
+	for (const row of s.mapped.values()) {
+		if (row.pending && s.versions.has(key(row)) && desired.has(key(row)))
+			statements.push(
+				db
+					.prepare(
+						"UPDATE blocks SET pending=0 WHERE owner=? AND remote=? AND target=?",
+					)
+					.bind(owner, row.remote, row.target),
+			);
+	}
+	let cursor = 0;
+	for (const [kind, method] of [
+		["create", "POST"],
+		["update", "PATCH"],
+		["remove", "DELETE"],
+	] as const) {
+		const groups = new Map<string, Task[]>();
+		for (const b of diff[kind]) {
+			const old = s.mapped.get(key(b));
+			const row =
+				kind === "create" && !old?.pending
+					? { remote: crypto.randomUUID().replaceAll("-", ""), marker: nonce() }
+					: old;
+			if (!row) throw Error("missing mapping");
+			const tasks = groups.get(b.target) ?? [];
+			tasks.push({
+				...b,
+				remote: row.remote,
+				marker: row.marker,
+				method,
+				etag: s.versions.get(key(b)),
+			});
+			groups.set(b.target, tasks);
 		}
-	});
-}
-export async function scheduled(_: unknown, env: Env) {
-	if (env.SYNC_MODE === "preview") return;
-	const owners = await env.DB.prepare(
-		"SELECT owner FROM sync_state WHERE enabled=?",
-	)
-		.bind(1)
-		.all<{ owner: string }>();
-	let failure: unknown;
-	for (const { owner } of owners.results) {
-		try {
-			await execute(env, owner);
-		} catch (error) {
-			failure ??= error;
+		for (const tasks of groups.values()) {
+			for (let i = 0; i < tasks.length; i += chunkSize) {
+				const chunk = tasks.slice(i, i + chunkSize);
+				statements.push(
+					db
+						.prepare(
+							"INSERT INTO sync_chunks(job,cursor,payload) VALUES(?,?,?)",
+						)
+						.bind(id, cursor, JSON.stringify(chunk)),
+				);
+				cursor += chunk.length;
+			}
 		}
 	}
-	if (failure) throw failure;
+	job.result =
+		"作成 " +
+		diff.create.length +
+		"件・更新 " +
+		diff.update.length +
+		"件・削除 " +
+		diff.remove.length +
+		"件";
+	job.total = cursor;
+	if (!cursor) statements.push(...finish(env, job));
+	else if (approval)
+		statements.unshift(
+			db
+				.prepare(
+					"INSERT INTO sync_jobs(id,owner,automatic,total,result,updated) VALUES(?,?,?,?,?,?)",
+				)
+				.bind(id, owner, job.automatic, cursor, job.result, Date.now()),
+		);
+	else
+		statements.push(
+			db
+				.prepare("UPDATE sync_jobs SET total=?,result=?,updated=? WHERE id=?")
+				.bind(cursor, job.result, Date.now(), id),
+		);
+	await guard();
+	await db.batch(statements);
+}
+
+async function dispatch(env: Env, ticket: Ticket) {
+	try {
+		await env.SYNC_QUEUE.send(ticket);
+	} catch {
+		// The scheduled sweep recovers the committed cursor even if delivery is uncertain.
+		console.error("sync_dispatch_failed");
+	}
+}
+
+export async function execute(env: Env, owner: string, approval: Approval) {
+	if (env.SYNC_MODE === "preview")
+		throw new SyncError("プレビューのみ利用できます。");
+	const job: Job = {
+		id: nonce(),
+		owner,
+		automatic: +approval.automatic,
+		total: null,
+		done: 0,
+		result: null,
+		updated: Date.now(),
+	};
+	try {
+		await locked(env, owner, (guard) => prepareJob(env, job, guard, approval));
+	} catch (error) {
+		report(error, 0);
+		throw error;
+	}
+	if (job.total) await dispatch(env, { id: job.id, cursor: 0 });
+	return {
+		total: job.total,
+		done: 0,
+		enabled: !job.total && !!job.automatic,
+		message: job.result,
+	};
+}
+
+async function applyChunk(env: Env, job: Job, guard: () => Promise<void>) {
+	const { owner, id, done } = job,
+		db = env.DB;
+	const chunk = await db
+		.prepare("SELECT payload FROM sync_chunks WHERE job=? AND cursor=?")
+		.bind(id, done)
+		.first<{ payload: string }>();
+	if (!chunk) throw Error("missing chunk");
+	const tasks: Task[] = JSON.parse(chunk.payload);
+	const target = tasks[0].target;
+	const account = await db
+		.prepare(
+			"SELECT ciphertext FROM accounts WHERE owner=? AND accounts.id=? AND writable=1",
+		)
+		.bind(owner, target)
+		.first<{ ciphertext: string }>();
+	if (!account) throw new SyncError("同期先の書き込み権限を確認してください。");
+	const refresh_token = await unseal(
+		env.TOKEN_KEY,
+		owner + ":" + target,
+		account.ciphertext,
+	);
+	const { access_token } = await token(env, {
+		grant_type: "refresh_token",
+		refresh_token,
+	});
+	await guard();
+	if (tasks[0].method === "POST") {
+		await db.batch(
+			tasks.map((b) =>
+				db
+					.prepare(
+						`INSERT INTO blocks(owner,source,event,target,remote,marker,start,end) VALUES(?,?,?,?,?,?,?,?)
+ ON CONFLICT(owner,source,event,target) DO UPDATE SET remote=excluded.remote,marker=excluded.marker,start=excluded.start,end=excluded.end,pending=1`,
+					)
+					.bind(
+						owner,
+						b.source,
+						b.event,
+						target,
+						b.remote,
+						b.marker,
+						b.start,
+						b.end,
+					),
+			),
+		);
+	}
+	await writeBlocks(access_token, tasks);
+	await guard();
+	job.done += tasks.length;
+	const updates = tasks.map((b) =>
+		b.method === "DELETE"
+			? db
+					.prepare("DELETE FROM blocks WHERE owner=? AND target=? AND remote=?")
+					.bind(owner, target, b.remote)
+			: db
+					.prepare(
+						"UPDATE blocks SET pending=0,start=?,end=? WHERE owner=? AND target=? AND remote=?",
+					)
+					.bind(b.start, b.end, owner, target, b.remote),
+	);
+	if (job.done === job.total) updates.push(...finish(env, job));
+	else
+		updates.push(
+			db
+				.prepare("DELETE FROM sync_chunks WHERE job=? AND cursor=?")
+				.bind(id, done),
+			db
+				.prepare("UPDATE sync_jobs SET done=?,updated=? WHERE id=?")
+				.bind(job.done, Date.now(), id),
+		);
+	await db.batch(updates);
+}
+
+function report(error: unknown, attempt: number) {
+	const cause = error instanceof SyncError ? error.cause : error;
+	if (error instanceof SyncError && !cause && attempt === 0) return;
+	// Avoid exposing Google response bodies, account details, or SQL parameters.
+	let reason = "validation";
+	if (cause instanceof GoogleFailure) reason = cause.message;
+	else if (cause instanceof Error) {
+		reason = cause.name;
+		if (/too many subrequests/i.test(cause.message))
+			reason = "subrequest_limit";
+		else if (cause.message.startsWith("D1_")) reason = "database";
+	}
+	console.error("sync_failed", { attempt, reason });
+}
+
+export async function consume(env: Env, ticket: Ticket, attempt: number) {
+	if (env.SYNC_MODE === "preview") return;
+	const initial = await getJob(env, ticket.id);
+	if (!initial || initial.done !== ticket.cursor) return;
+	const next = await locked(
+		env,
+		initial.owner,
+		async (guard) => {
+			const job = await getJob(env, ticket.id);
+			if (!job || job.done !== ticket.cursor) return;
+			try {
+				if (Date.now() - job.updated > 30 * 60000)
+					throw new SyncError(
+						"同期の再開期限を過ぎました。もう一度件数を確認してください。",
+					);
+				if (job.total === null) await prepareJob(env, job, guard);
+				else await applyChunk(env, job, guard);
+				if (job.done !== job.total) return { id: job.id, cursor: job.done };
+			} catch (error) {
+				report(error, attempt);
+				if (attempt < 4 && (!(error instanceof SyncError) || error.cause))
+					throw error;
+				await guard();
+				await env.DB.batch(
+					finish(env, job, error instanceof SyncError ? error.message : failed),
+				);
+				throw new SyncError(
+					error instanceof SyncError ? error.message : failed,
+				);
+			}
+		},
+		initial.id,
+	);
+	if (next) await dispatch(env, next);
+}
+
+export async function queue(batch: MessageBatch<Ticket>, env: Env) {
+	for (const message of batch.messages) {
+		try {
+			await consume(env, message.body, message.attempts);
+			message.ack();
+		} catch {
+			// Busy lease, transient Google/D1 failure, or an already finalized job.
+			if (await getJob(env, message.body.id))
+				message.retry({
+					delaySeconds: Math.min(90, 5 * 2 ** message.attempts),
+				});
+			else message.ack();
+		}
+	}
+}
+
+export async function scheduled(_: unknown, env: Env) {
+	if (env.SYNC_MODE === "preview") return;
+	const now = Date.now(),
+		db = env.DB;
+	// Recover missed sends and interrupted consumers. One active job per owner.
+	const stale = await db
+		.prepare("SELECT id,done AS cursor FROM sync_jobs WHERE updated<?")
+		.bind(now - 120000)
+		.all<Ticket>();
+	const created = await db
+		.prepare(
+			`INSERT OR IGNORE INTO sync_jobs(id,owner,automatic,updated)
+ SELECT lower(hex(randomblob(16))),owner,1,? FROM sync_state WHERE enabled=1 AND expires<=?
+ RETURNING id,done AS cursor`,
+		)
+		.bind(now, now)
+		.all<Ticket>();
+	const tickets = [...stale.results, ...created.results];
+	for (let i = 0; i < tickets.length; i += 100)
+		await env.SYNC_QUEUE.sendBatch(
+			tickets.slice(i, i + 100).map((body) => ({ body })),
+		);
 }

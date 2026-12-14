@@ -1,3 +1,6 @@
+export const syncDays = 30;
+export const syncUntil = (now: number) => now + syncDays * 86400000;
+
 export type Rule = { id: string; source: boolean; target: boolean };
 export type Entry = {
 	calendar: string;
@@ -40,7 +43,7 @@ export function plan(
 	complete: boolean,
 ) {
 	if (!complete) throw new Error("カレンダーの取得が完了していません");
-	const until = now + 60 * 86400000;
+	const until = syncUntil(now);
 	const active = entries.filter(
 		(e) =>
 			!e.generated &&

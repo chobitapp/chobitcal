@@ -15,6 +15,9 @@ export default defineConfig(({ mode }) => {
 				ADMIN_EMAIL: bindings.secret(),
 				TOKEN_KEY: bindings.secret(),
 				SYNC_MODE: bindings.text(live ? "production" : "preview"),
+				SYNC_QUEUE: bindings.queue({
+					name: live ? "chobitcal-sync" : "chobitcal-sync-local",
+				}),
 				DB: bindings.d1({
 					name: "chobitcal",
 					id: live
@@ -25,7 +28,19 @@ export default defineConfig(({ mode }) => {
 			assets: { runWorkerFirst: ["/api/*"] },
 			workersDev: false,
 			domains: live ? ["chobitcal.nanabit.dev"] : [],
-			triggers: live ? [triggers.scheduled({ schedule: "*/5 * * * *" })] : [],
+			observability: { enabled: live, redactQueryString: true },
+			triggers: live
+				? [
+						triggers.scheduled({ schedule: "*/5 * * * *" }),
+						triggers.queue({
+							name: "chobitcal-sync",
+							maxBatchSize: 1,
+							maxBatchTimeout: 1,
+							maxRetries: 5,
+							retryDelay: 10,
+						}),
+					]
+				: [],
 		},
 	};
 });

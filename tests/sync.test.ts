@@ -41,8 +41,8 @@ test("対象外への変更でブロックを削除。生成予定は再転送�
 		assert.equal(diff.next.length, 0);
 	}
 });
-test("進行中を含み、終了済みと60日後の境界を除く", () => {
-	const limit = 60 * 86400000;
+test("進行中を含み、終了済みと30日後の境界を除く", () => {
+	const limit = 30 * 86400000;
 	const diff = plan(
 		rules,
 		[

@@ -1,5 +1,12 @@
-import { createMemo, createSignal, For, Show, Loading } from "solid-js";
-import { routes, type Rule } from "./sync";
+import {
+	createEffect,
+	createMemo,
+	createSignal,
+	For,
+	Show,
+	Loading,
+} from "solid-js";
+import { syncDays, routes, type Rule } from "./sync";
 import * as Dialog from "@kobalte/core/dialog";
 import * as Check from "@kobalte/core/checkbox";
 
@@ -16,6 +23,9 @@ type Status = {
 	error?: string;
 };
 type SyncStatus = {
+	done: number | null;
+	total: number | null;
+	automatic: number | null;
 	enabled: number;
 	last_result: string | null;
 	last_success: number | null;
@@ -46,13 +56,11 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 
 export function Google() {
 	const status = createMemo(() =>
-		request<Status>("status").catch(
-			(): Status => ({
-				configured: false,
-				authenticated: false,
-				error: "接続できません。ページを再読み込みしてください。",
-			}),
-		),
+		request<Status>("status").catch((): Status => ({
+			configured: false,
+			authenticated: false,
+			error: "接続できません。ページを再読み込みしてください。",
+		})),
 	);
 	return (
 		<>
@@ -186,16 +194,49 @@ function Connected(props: {
 		}
 	}
 	const [counts, setCounts] = createSignal<Count[]>([]);
-	const [busy, setBusy] = createSignal(false);
+	const [pending, setPending] = createSignal(false);
+	const [running, setRunning] = createSignal(props.sync?.done != null);
+	const busy = () => pending() || running();
 	const [message, setMessage] = createSignal("");
 	const needsAccount = () =>
 		props.accounts.length < 2 || props.missingAccounts > 0;
 	const [confirmed, setConfirmed] = createSignal("");
 	const [enabled, setEnabled] = createSignal(!!props.sync?.enabled);
 	const [automatic, setAutomatic] = createSignal(
-		!props.previewOnly && !!props.sync?.enabled,
+		!props.previewOnly && !!(props.sync?.automatic ?? props.sync?.enabled),
 	);
 	const [last, setLast] = createSignal(props.sync?.last_success);
+	const progress = (done: number, total: number | null) =>
+		total === null ? "同期の準備中…" : "同期中 " + done + " / " + total + " 件";
+	createEffect(running, (active) => {
+		if (!active) return;
+		let cancelled = false;
+		let timer: ReturnType<typeof setTimeout>;
+		async function poll() {
+			try {
+				const { sync } = await request<Status>("progress");
+				if (cancelled) return;
+				if (!sync) throw Error();
+				if (sync.done === null) {
+					setRunning(false);
+					setEnabled(!!sync.enabled);
+					setLast(sync.last_success);
+					setMessage(sync.last_result ?? "同期が終了しました。");
+					return;
+				}
+				setMessage(progress(sync.done, sync.total));
+			} catch {
+				if (cancelled) return;
+				setMessage("進捗を取得できませんでした。再接続しています…");
+			}
+			timer = setTimeout(poll, 2500);
+		}
+		void poll();
+		return () => {
+			cancelled = true;
+			clearTimeout(timer);
+		};
+	});
 	const email = (id: string) => props.accounts.find((a) => a.id === id)?.email;
 	const links = createMemo(() => routes(rules()));
 	const missing = createMemo(() =>
@@ -223,7 +264,7 @@ function Connected(props: {
 			if (!canApply()) return;
 			setReview(false);
 		}
-		setBusy(true);
+		setPending(true);
 		setMessage("");
 		try {
 			if (operation === "preview") {
@@ -246,13 +287,23 @@ function Connected(props: {
 				await request("settings", rules());
 				setMessage("設定を保存しました。カレンダーへの書き込みはありません。");
 			} else {
-				const data = await request<{ message: string; enabled: boolean }>(
-					"sync",
-					{ rules: rules(), fingerprint: confirmed(), automatic: automatic() },
-				);
+				const data = await request<{
+					message: string;
+					enabled: boolean;
+					total: number;
+				}>("sync", {
+					rules: rules(),
+					fingerprint: confirmed(),
+					automatic: automatic(),
+				});
 				setEnabled(data.enabled);
-				setMessage("同期しました。" + data.message);
-				setLast(Date.now());
+				if (data.total) {
+					setMessage(progress(0, data.total));
+					setRunning(true);
+				} else {
+					setMessage("同期しました。" + data.message);
+					setLast(Date.now());
+				}
 				setCounts([]);
 				setConfirmed("");
 			}
@@ -262,10 +313,13 @@ function Connected(props: {
 			setMessage(e instanceof Error ? e.message : "再試行してください。");
 			if (operation === "sync") {
 				const current = await request<Status>("status").catch(() => null);
-				if (current) setEnabled(!!current.sync?.enabled);
+				if (current) {
+					setEnabled(!!current.sync?.enabled);
+					setRunning(current.sync?.done != null);
+				}
 			}
 		} finally {
-			setBusy(false);
+			setPending(false);
 		}
 	}
 
@@ -398,7 +452,7 @@ function Connected(props: {
 				<section>
 					<div class="bar">
 						<h2>同期プレビュー</h2>
-						<small>今後60日間</small>
+						<small>今後{syncDays}日間</small>
 					</div>
 					<div class="sync-meta">
 						<Show when={!props.previewOnly}>
@@ -429,6 +483,7 @@ function Connected(props: {
 					</div>
 					<Show
 						when={
+							!running() &&
 							!message() &&
 							last() === props.sync?.last_success &&
 							props.sync?.last_result
@@ -532,7 +587,7 @@ function Connected(props: {
 									}
 								>
 									<Dialog.Description>
-										今後60日間の「予定あり」を変更します。
+										今後{syncDays}日間の「予定あり」を変更します。
 									</Dialog.Description>
 									<For each={counts()}>
 										{(row) => (
@@ -568,7 +623,10 @@ function Connected(props: {
 							</Dialog.Content>
 						</Dialog.Portal>
 					</Dialog.Root>
-					<p role="status">{busy() ? "処理中…" : message()}</p>
+					<p role="status">{pending() ? "処理中…" : message()}</p>
+					<Show when={running()}>
+						<small>画面を閉じても同期は続きます。</small>
+					</Show>
 				</section>
 			</Show>
 		</>

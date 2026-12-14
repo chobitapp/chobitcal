@@ -1,4 +1,4 @@
-import type { Entry } from "../src/sync.ts";
+import { syncUntil, type Entry } from "../src/sync.ts";
 export type Secrets = {
 	GOOGLE_CLIENT_ID: string;
 	GOOGLE_CLIENT_SECRET: string;
@@ -140,7 +140,7 @@ export async function readEntries(
 	);
 	url.search = new URLSearchParams({
 		timeMin: new Date(now).toISOString(),
-		timeMax: new Date(now + 60 * 86400000).toISOString(),
+		timeMax: new Date(syncUntil(now)).toISOString(),
 		singleEvents: "true",
 		maxResults: "2500",
 		maxAttendees: "1",
@@ -182,59 +182,199 @@ export async function readEntries(
 
 const endpoint =
 	"https://www.googleapis.com/calendar/v3/calendars/primary/events";
-export async function lookup(access: string, id: string) {
-	const url =
-		endpoint +
-		"/" +
-		encodeURIComponent(id) +
-		"?fields=id,etag,status,start,end,visibility,transparency,reminders,recurringEventId,attendeesOmitted,attendees(self),extendedProperties/private";
-	try {
-		const item = await google<EventItem>(url, auth(access));
-		return item.status === "cancelled" ? null : item;
-	} catch (err) {
-		if (err instanceof GoogleFailure && /^(404|410)-/.test(err.message))
-			return null;
-		throw err;
+export async function lookupMany(access: string, ids: string[]) {
+	const found = new Map<string, EventItem>();
+	for (let start = 0; start < ids.length; start += 50) {
+		const group = ids.slice(start, start + 50);
+		const results = await sendParts(
+			access,
+			group.map((id) => ({
+				method: "GET",
+				path:
+					eventsPath +
+					"/" +
+					encodeURIComponent(id) +
+					"?fields=id,etag,status,start,end,visibility,transparency,reminders,recurringEventId,attendeesOmitted,attendees(self),extendedProperties/private",
+			})),
+		);
+		for (const [i, { status, body }] of results.entries()) {
+			if (status === 404 || status === 410) continue;
+			if (status !== 200) throw new GoogleFailure(status + "-lookup");
+			const item = JSON.parse(body) as EventItem;
+			if (item.id !== group[i]) throw Error("lookup mismatch");
+			if (item.status !== "cancelled") found.set(item.id, item);
+		}
 	}
+	return found;
 }
 
-export async function writeBlock(
-	access: string,
-	method: "POST" | "PATCH" | "DELETE",
-	b: { remote: string; marker: string; start: number; end: number },
-	etag?: string,
-) {
-	if (method !== "POST" && !etag) throw Error("missing etag");
-	const body = {
-		...(method === "POST" ? { id: b.remote } : {}),
-		summary: "予定あり",
-		visibility: "private",
-		transparency: "opaque",
-		reminders: { useDefault: false, overrides: [] },
-		start: { dateTime: new Date(b.start).toISOString() },
-		end: { dateTime: new Date(b.end).toISOString() },
-		extendedProperties: { private: { chobitcal: b.marker } },
-	};
-	const url =
-		endpoint +
-		(method === "POST" ? "" : "/" + encodeURIComponent(b.remote)) +
-		"?sendUpdates=none" +
-		(method === "DELETE" ? "" : "&fields=id");
-	const response = await fetch(url, {
-		method,
-		redirect: "manual",
+export type Write = {
+	method: "POST" | "PATCH" | "DELETE";
+	remote: string;
+	marker: string;
+	start: number;
+	end: number;
+	etag?: string;
+};
+
+type Part = {
+	method: string;
+	path: string;
+	headers?: Record<string, string>;
+	body?: string;
+};
+type Result = { status: number; body: string };
+const calendar = "https://www.googleapis.com";
+const eventsPath = new URL(endpoint).pathname;
+
+// Google returns one application/http response per part, in request order.
+// Never interpret the outer 200 as confirmation of individual operations.
+async function sendParts(access: string, parts: Part[]): Promise<Result[]> {
+	const common = {
+		...auth(access),
+		redirect: "manual" as const,
 		signal: AbortSignal.timeout(15000),
+	};
+	if (parts.length === 1) {
+		const p = parts[0];
+		const res = await fetch(calendar + p.path, {
+			...common,
+			headers: { ...common.headers, ...p.headers },
+			method: p.method === "GET" ? undefined : p.method,
+			body: p.body,
+		});
+		return [{ status: res.status, body: await res.text() }];
+	}
+	const boundary = "batch_" + nonce();
+	const body =
+		parts
+			.map((p, i) => {
+				const lines = [
+					"--" + boundary,
+					"Content-Type: application/http",
+					"Content-ID: <item-" + i + ">",
+					"",
+					p.method + " " + p.path + " HTTP/1.1",
+				];
+				for (const [name, value] of Object.entries(p.headers ?? {})) {
+					if (/[\r\n]/.test(value)) throw Error("invalid header");
+					lines.push(name + ": " + value);
+				}
+				return [...lines, "", p.body ?? "", ""].join("\r\n");
+			})
+			.join("") +
+		"--" +
+		boundary +
+		"--\r\n";
+	const response = await fetch(calendar + "/batch/calendar/v3", {
+		...common,
+		method: "POST",
 		headers: {
-			...auth(access).headers,
-			"Content-Type": "application/json",
-			...(etag ? { "If-Match": etag } : {}),
+			...common.headers,
+			"Content-Type": "multipart/mixed; boundary=" + boundary,
 		},
-		body: method === "DELETE" ? undefined : JSON.stringify(body),
+		body,
 	});
-	if (!response.ok) throw Error("write");
+	if (!response.ok) throw new GoogleFailure(response.status + "-batch");
+	const delimiter = /boundary="?([^";\s]+)/i.exec(
+		response.headers.get("Content-Type") ?? "",
+	)?.[1];
+	if (!delimiter) throw Error("batch boundary");
+	const sections = (await response.text())
+		.replaceAll("\r\n", "\n")
+		.split("--" + delimiter);
 	if (
-		method !== "DELETE" &&
-		((await response.json()) as { id: string }).id !== b.remote
+		sections.length !== parts.length + 2 ||
+		!sections.at(-1)?.startsWith("--")
 	)
-		throw Error("unexpected id");
+		throw Error("incomplete batch");
+	return sections.slice(1, -1).map((section, i) => {
+		const headersEnd = section.indexOf("\n\n");
+		const id = /^Content-ID:\s*<response-item-(\d+)>/im.exec(
+			section.slice(0, headersEnd),
+		);
+		const http = section.slice(headersEnd + 2);
+		const status = /^HTTP\/\d(?:\.\d)? (\d{3})\b/.exec(http);
+		const end = http.indexOf("\n\n");
+		if (!status || headersEnd < 0 || end < 0 || (id && Number(id[1]) !== i))
+			throw Error("invalid batch");
+		return { status: Number(status[1]), body: http.slice(end + 2) };
+	});
+}
+
+export async function writeBlocks(access: string, writes: Write[]) {
+	const parts = writes.map(
+		({ method, remote, marker, start, end, etag }): Part => {
+			if (method !== "POST" && !etag) throw Error("missing etag");
+			return {
+				method,
+				path:
+					eventsPath +
+					(method === "POST" ? "" : "/" + encodeURIComponent(remote)) +
+					"?sendUpdates=none" +
+					(method === "DELETE" ? "" : "&fields=id"),
+				headers: {
+					"Content-Type": "application/json",
+					...(etag ? { "If-Match": etag } : {}),
+				},
+				body:
+					method === "DELETE"
+						? undefined
+						: JSON.stringify({
+								...(method === "POST" ? { id: remote } : {}),
+								summary: "予定あり",
+								visibility: "private",
+								transparency: "opaque",
+								reminders: { useDefault: false, overrides: [] },
+								start: { dateTime: new Date(start).toISOString() },
+								end: { dateTime: new Date(end).toISOString() },
+								extendedProperties: {
+									private: { chobitcal: marker },
+								},
+							}),
+			};
+		},
+	);
+	const results = await sendParts(access, parts);
+	const conflicts = writes.filter(
+		(w, i) =>
+			(w.method === "POST" && results[i].status === 409) ||
+			(w.method === "PATCH" && results[i].status === 412),
+	);
+	const confirmed = await lookupMany(
+		access,
+		conflicts.map((w) => w.remote),
+	);
+	for (const [i, { status, body }] of results.entries()) {
+		const w = writes[i];
+		if (status >= 200 && status < 300) {
+			if (w.method !== "DELETE" && JSON.parse(body).id !== w.remote)
+				throw Error("unexpected id");
+			continue;
+		}
+		if (w.method === "DELETE" && (status === 404 || status === 410)) continue;
+		// The previous attempt may have committed at Google before its response was lost.
+		if (
+			(w.method === "POST" && status === 409) ||
+			(w.method === "PATCH" && status === 412)
+		) {
+			const item = confirmed.get(w.remote);
+			const meta = item?.extendedProperties?.private;
+			if (
+				item &&
+				meta?.chobitcal === w.marker &&
+				Date.parse(item.start?.dateTime ?? "") === w.start &&
+				Date.parse(item.end?.dateTime ?? "") === w.end &&
+				item.visibility === "private" &&
+				item.transparency !== "transparent" &&
+				item.reminders?.useDefault === false &&
+				!item.reminders.overrides?.length &&
+				!item.attendees?.length &&
+				!item.attendeesOmitted &&
+				!item.recurringEventId
+			)
+				continue;
+		}
+		throw new GoogleFailure(status + "-write");
+	}
 }
