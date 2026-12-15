@@ -82,6 +82,15 @@ button {
 	letter-spacing: 0.02em;
 	color: #1c2535;
 }
+.brand::before {
+	content: "";
+	width: 1em;
+	height: 1em;
+	flex-shrink: 0;
+	margin-right: 0.3em;
+	background: url("/bit.png") center / contain no-repeat;
+	image-rendering: pixelated;
+}
 .brand span {
 	background: #ff6699;
 	color: white;
